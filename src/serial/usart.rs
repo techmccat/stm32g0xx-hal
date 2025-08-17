@@ -9,6 +9,8 @@ use core::marker::PhantomData;
 use cortex_m::interrupt;
 use nb::block;
 
+use embedded_io::{ErrorKind, Read, ReadReady, Write, WriteReady};
+
 /// Serial error
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -21,6 +23,28 @@ pub enum Error {
     Overrun,
     /// Parity check error
     Parity,
+    /// Write buffer full
+    WriteZero,
+}
+
+impl embedded_io::Error for Error {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Framing | Self::Noise | Self::Parity => ErrorKind::InvalidData,
+            Self::Overrun => ErrorKind::OutOfMemory,
+            Self::WriteZero => ErrorKind::WriteZero,
+        }
+    }
+}
+
+impl<USART, Config> embedded_io::ErrorType for Serial<USART, Config> {
+    type Error = Error;
+}
+impl<USART, Config> embedded_io::ErrorType for Tx<USART, Config> {
+    type Error = Error;
+}
+impl<USART, Config> embedded_io::ErrorType for Rx<USART, Config> {
+    type Error = Error;
 }
 
 /// Interrupt event
@@ -277,48 +301,80 @@ macro_rules! uart_shared {
         impl<Config> Rx<$USARTX, Config> {
             pub fn read(&mut self) -> nb::Result<u8, Error> {
                 let usart = unsafe { &(*$USARTX::ptr()) };
-                let isr = usart.isr().read();
-                Err(
-                    if isr.pe().bit_is_set() {
-                        usart.icr().write(|w| w.pecf().set_bit());
-                        nb::Error::Other(Error::Parity)
-                    } else if isr.fe().bit_is_set() {
-                        usart.icr().write(|w| w.fecf().set_bit());
-                        nb::Error::Other(Error::Framing)
-                    } else if {
-                        #[cfg(not(any(feature = "stm32g0b1", feature = "stm32g0c1")))]
-                        let f = isr.nf().bit_is_set();
-                        #[cfg(any(feature = "stm32g0b1", feature = "stm32g0c1"))]
-                        let f = isr.ne().bit_is_set();
-                        f
-                    }
-                    {
-                        #[cfg(not(any(feature = "stm32g0b1", feature = "stm32g0c1")))]
-                        usart.icr().write(|w| w.ncf().set_bit());
-                        #[cfg(any(feature = "stm32g0b1", feature = "stm32g0c1"))]
-                        usart.icr().write(|w| w.necf().set_bit());
-                        nb::Error::Other(Error::Noise)
-                    } else if isr.ore().bit_is_set() {
-                        usart.icr().write(|w| w.orecf().set_bit());
-                        nb::Error::Other(Error::Overrun)
-                    } else if {
-                        #[cfg(not(any(feature = "stm32g0b1", feature = "stm32g0c1")))]
-                        let f = isr.rxne().bit_is_set();
-                        #[cfg(any(feature = "stm32g0b1", feature = "stm32g0c1"))]
-                        let f = isr.rxfne().bit_is_set();
-                        f
-                    } {
-                        return Ok(usart.rdr().read().bits() as u8)
-                    } else {
-                        nb::Error::WouldBlock
-                    }
-                )
+                if self.read_ready()? {
+                    Ok(usart.rdr().read().bits() as u8)
+                } else {
+                    Err(nb::Error::WouldBlock)
+                }
             }
         }
 
         impl<Config> Serial<$USARTX, Config> {
             pub fn read(&mut self) -> nb::Result<u8, Error> {
                 self.rx.read()
+            }
+        }
+
+        impl<Config> Read for Rx<$USARTX, Config> {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+                if buf.is_empty() { return Ok(0) }
+                while !self.read_ready()? { core::hint::spin_loop() }
+                for (cnt, cell) in buf.into_iter().enumerate() {
+                    match self.read() {
+                        Ok(byte) => *cell = byte,
+                        Err(nb::Error::Other(e)) => return Err(e),
+                        Err(nb::Error::WouldBlock) => return Ok(cnt)
+                    }
+                }
+                Ok(buf.len())
+            }
+        }
+
+        impl<Config> ReadReady for Rx<$USARTX, Config> {
+            fn read_ready(&mut self) -> Result<bool, Self::Error> {
+                let usart = unsafe { &(*$USARTX::ptr()) };
+                let isr = usart.isr().read();
+                Err(
+                    if isr.pe().bit_is_set() {
+                        usart.icr().write(|w| w.pecf().set_bit());
+                        Error::Parity
+                    } else if isr.fe().bit_is_set() {
+                        usart.icr().write(|w| w.fecf().set_bit());
+                        Error::Framing
+                    } else if {
+                        #[cfg(not(any(feature = "stm32g0b1", feature = "stm32g0c1")))]
+                        let f =  isr.nf().bit_is_set();
+                        #[cfg(any(feature = "stm32g0b1", feature = "stm32g0c1"))]
+                        let f = isr.ne().bit_is_set();
+                        f
+                    } {
+                        #[cfg(not(any(feature = "stm32g0b1", feature = "stm32g0c1")))]
+                        usart.icr().write(|w| w.ncf().set_bit());
+                        #[cfg(any(feature = "stm32g0b1", feature = "stm32g0c1"))]
+                        usart.icr().write(|w| w.necf().set_bit());
+                        Error::Noise
+                    } else if isr.ore().bit_is_set() {
+                        usart.icr().write(|w| w.orecf().set_bit());
+                        Error::Overrun
+                    } else {
+                        #[cfg(not(any(feature = "stm32g0b1", feature = "stm32g0c1")))]
+                        let f = isr.rxne().bit_is_set();
+                        #[cfg(any(feature = "stm32g0b1", feature = "stm32g0c1"))]
+                        let f = isr.rxfne().bit_is_set();
+                        return Ok(f)
+                    })
+            }
+        }
+
+        impl<Config> Read for Serial<$USARTX, Config> {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+                Read::read(&mut self.rx, buf)
+            }
+        }
+
+        impl<Config> ReadReady for Serial<$USARTX, Config> {
+            fn read_ready(&mut self) -> Result<bool, Self::Error> {
+                self.rx.read_ready()
             }
         }
 
@@ -348,7 +404,7 @@ macro_rules! uart_shared {
         }
 
         impl<Config> Tx<$USARTX, Config> {
-            pub fn flush(&mut self) -> nb::Result<(), nb::Error<Error>> {
+            pub fn flush(&mut self) -> nb::Result<(), Error> {
                 let usart = unsafe { &(*$USARTX::ptr()) };
                 if usart.isr().read().tc().bit_is_set() {
                     Ok(())
@@ -357,15 +413,9 @@ macro_rules! uart_shared {
                 }
             }
 
-            pub fn write(&mut self, byte: u8) -> nb::Result<(), nb::Error<Error>> {
+            pub fn write(&mut self, byte: u8) -> nb::Result<(), Error> {
                 let usart = unsafe { &(*$USARTX::ptr()) };
-                if {
-                    #[cfg(not(any(feature = "stm32g0b1", feature = "stm32g0c1")))]
-                    let f = usart.isr().read().txe().bit_is_set();
-                    #[cfg(any(feature = "stm32g0b1", feature = "stm32g0c1"))]
-                    let f = usart.isr().read().txfnf().bit_is_set();
-                    f
-                } {
+                if self.write_ready()? {
                     usart.tdr().write(|w| unsafe { w.bits(byte as u32) });
                     Ok(())
                 } else {
@@ -374,12 +424,56 @@ macro_rules! uart_shared {
             }
         }
 
+        impl<Config> Write for Tx<$USARTX, Config> {
+            fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+                if !self.write_ready()? { return Err(Error::WriteZero) }
+                for (cnt, byte) in buf.into_iter().enumerate() {
+                    match self.write(*byte) {
+                        Ok(()) => (),
+                        Err(nb::Error::Other(e)) => return Err(e),
+                        Err(nb::Error::WouldBlock) => return Ok(cnt)
+                    }
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                nb::block!(self.flush())
+            }
+        }
+
+        impl<Config> WriteReady for Tx<$USARTX, Config> {
+            fn write_ready(&mut self) -> Result<bool, Self::Error> {
+                let usart = unsafe { &(*$USARTX::ptr()) };
+                #[cfg(not(any(feature = "stm32g0b1", feature = "stm32g0c1")))]
+                let f = usart.isr().read().txe().bit_is_set();
+                #[cfg(any(feature = "stm32g0b1", feature = "stm32g0c1"))]
+                let f = usart.isr().read().txfnf().bit_is_set();
+                Ok(f)
+            }
+        }
+
+        impl<Config> Write for Serial<$USARTX, Config> {
+            fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+                Write::write(&mut self.tx, buf)
+            }
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                Write::flush(&mut self.tx)
+            }
+        }
+
+        impl<Config> WriteReady for Serial<$USARTX, Config> {
+            fn write_ready(&mut self) -> Result<bool, Self::Error> {
+                self.tx.write_ready()
+            }
+        }
+
         impl<Config> Serial<$USARTX, Config> {
-            pub fn flush(&mut self) -> nb::Result<(), nb::Error<Error>> {
+            pub fn flush(&mut self) -> nb::Result<(), Error> {
                 self.tx.flush()
             }
 
-            pub fn write(&mut self, byte: u8) -> nb::Result<(), nb::Error<Error>> {
+            pub fn write(&mut self, byte: u8) -> nb::Result<(), Error> {
                 self.tx.write(byte)
             }
         }

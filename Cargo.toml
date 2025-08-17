@@ -21,6 +21,7 @@ nb = "1.1.0"
 defmt = { version = "0.3.10", optional = true }
 fugit = "0.3.7"
 embedded-hal = "1.0.0"
+embedded-io = "0.6.1"
 bare-metal = "1.0.0"
 portable-atomic = { version = "1.10.0", features = ["critical-section"] }
 
@@ -49,7 +50,7 @@ panic-probe = "0.3.2"
 default = ["i2c-blocking"]
 device-selected = []
 rt = ["stm32g0/rt"]
-defmt = ["dep:defmt", "embedded-hal/defmt-03", "stm32g0/defmt"]
+defmt = ["dep:defmt", "embedded-hal/defmt-03", "embedded-io/defmt-03", "stm32g0/defmt"]
 stm32g030 = ["stm32g0/stm32g030", "stm32g0x0", "device-selected"]
 stm32g070 = ["stm32g0/stm32g070", "stm32g0x0", "device-selected"]
 stm32g031 = ["stm32g0/stm32g031", "stm32g0x1", "device-selected"]
